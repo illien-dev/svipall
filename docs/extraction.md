@@ -82,7 +82,7 @@ stage that dropped it, by extracting the same page four ways:
 | a density threshold removed it | 60 | swept; see below |
 | the region selector or an unreachable pruner clause | 381 | three experiments, all rejected |
 
-The third row is the tool's own invariant, stated in `CLAUDE.md`: *hidden text never reaches the
+The third row is the tool's own invariant, stated in `AGENTS.md`: *hidden text never reaches the
 model*. It exists because a paragraph parked at `left:-9999px` reads to an agent exactly like the
 article does, and that is the whole prompt-injection surface. 123 phrases a human annotator marked
 as content sit behind it. Extracting them would raise this number and break the promise; the
