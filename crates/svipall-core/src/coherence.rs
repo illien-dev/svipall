@@ -92,6 +92,20 @@ pub fn violations(id: &IdentityProfile) -> Vec<Violation> {
         Engine::Firefox if has_hints => out.push(v("client-hints", "Firefox emitting Sec-CH-UA")),
         _ => {}
     }
+    // The brand list ↔ the version. Which brand is made up, and in what order the three go, follows
+    // from the major, so a list that belongs to another release is a contradiction in one header.
+    if id.engine == Engine::Chrome {
+        let own = IdentityProfile::for_major(id.chrome_major, id.os).sec_ch_ua;
+        if id.sec_ch_ua != own {
+            out.push(v(
+                "client-hint-brands",
+                format!(
+                    "Chrome {} sends {own}, not {}",
+                    id.chrome_major, id.sec_ch_ua
+                ),
+            ));
+        }
+    }
     // Firefox has no navigator.deviceMemory, navigator.connection or performance.memory. The
     // struct still carries values (they are Chrome's), but a Firefox identity must never emit them,
     // which the stealth surface enforces by reading `engine`; here we assert the intent holds.
@@ -313,6 +327,17 @@ mod tests {
         // nav_headers only emits hints for the Chrome engine, so a Firefox engine stays clean —
         // this asserts the header layer, not just the field.
         assert!(!violations(&id).iter().any(|x| x.rule == "client-hints"));
+    }
+
+    #[test]
+    fn a_brand_list_of_another_major_is_caught() {
+        let mut id = IdentityProfile::for_major(MAX_EMULATED_CHROME, Os::Windows);
+        id.sec_ch_ua = IdentityProfile::for_major(147, Os::Windows)
+            .sec_ch_ua
+            .replace("147", &MAX_EMULATED_CHROME.to_string());
+        assert!(violations(&id)
+            .iter()
+            .any(|x| x.rule == "client-hint-brands"));
     }
 
     #[test]

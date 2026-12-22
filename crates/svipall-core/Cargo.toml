@@ -29,6 +29,8 @@ toml = { workspace = true }
 # The REST API's bearer key, generated on first use. v4 is the same recipe the dashboard's per-run
 # token already uses, and it is backed by the platform CSPRNG rather than something hand-rolled.
 uuid = { workspace = true }
+# The zone this machine is in, by its IANA name: what a browser on it says its clock is.
+iana-time-zone = "0.1"
 
 pdf-extract = { version = "0.9", optional = true }
 # The page images of a scanned PDF, for the text reader. Already in the tree under pdf-extract.

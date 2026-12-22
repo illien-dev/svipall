@@ -19,6 +19,102 @@ pub const MAX_EMULATED_CHROME: u16 = 149;
 /// `wreq-util` 0.2 carries Firefox profiles through 151.
 pub const MAX_EMULATED_FIREFOX: u16 = 151;
 
+/// The clock of an identity whose machine cannot say its own zone, or must not.
+pub const DEFAULT_TIMEZONE: &str = "America/New_York";
+
+/// The three brands of `Sec-CH-UA`, in the order Chrome `major` sends them.
+///
+/// One of the three is made up on purpose, so that no server can parse the list by position, and
+/// the browser derives its spelling, its version and the order from its own major. A list copied
+/// from one release and sent by another is therefore wrong in a way a server can compute, which is
+/// what every identity here sent for every major but 147.
+fn brands(major: u16) -> [(String, String); 3] {
+    const FILLER: [&str; 11] = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
+    const MADE_UP_VERSION: [&str; 3] = ["8", "99", "24"];
+    // Where the made-up brand, Chromium and Chrome go, for each remainder of six.
+    const ORDER: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let m = usize::from(major);
+    let made_up = format!("Not{}A{}Brand", FILLER[m % 11], FILLER[(m + 1) % 11]);
+    let order = ORDER[m % 6];
+    let mut out: [(String, String); 3] = Default::default();
+    out[order[0]] = (made_up, MADE_UP_VERSION[m % 3].to_string());
+    out[order[1]] = ("Chromium".into(), major.to_string());
+    out[order[2]] = ("Google Chrome".into(), major.to_string());
+    out
+}
+
+/// What `Sec-CH-UA-Platform-Version` says for a Windows build. It is not the build: Chrome reports
+/// the version of an API contract, and Windows 11 is told from 10 by it.
+#[cfg(any(target_os = "windows", test))]
+fn windows_platform_version(build: u32) -> &'static str {
+    match build {
+        26100.. => "19.0.0",
+        22621.. => "15.0.0",
+        22000.. => "14.0.0",
+        _ => "10.0.0",
+    }
+}
+
+/// A system version as Chrome writes it: always three numbers.
+#[cfg(any(target_os = "macos", test))]
+fn three_parts(said: &str) -> Option<String> {
+    let mut parts = said
+        .trim()
+        .split('.')
+        .map(|part| part.parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    parts.resize(3, 0);
+    Some(format!("{}.{}.{}", parts[0], parts[1], parts[2]))
+}
+
+/// What a command prints, when it is there to ask.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn printed(command: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(command)
+        .args(args)
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The version a browser on this machine gives for its system, asked once. `None` where it gives
+/// none.
+fn host_platform_version() -> Option<&'static str> {
+    static SAID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SAID.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        {
+            let build = printed(
+                "reg",
+                &[
+                    "query",
+                    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                    "/v",
+                    "CurrentBuildNumber",
+                ],
+            )?;
+            let build = build.split_whitespace().last()?.parse().ok()?;
+            Some(windows_platform_version(build).to_string())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            three_parts(&printed("sw_vers", &["-productVersion"])?)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            None
+        }
+    })
+    .as_deref()
+}
+
 /// Which browser this identity is. It decides the whole shape: Chrome sends client hints and a
 /// `priority` header, Firefox sends neither and orders its headers differently; the two engines
 /// also disagree on which JavaScript surfaces even exist. An identity that mixes them is the
@@ -128,6 +224,9 @@ pub struct IdentityProfile {
     pub engine: Engine,
     pub chrome_major: u16,
     pub full_version: String,
+    /// The version the running browser was built as (`159.0.8154.59`). The user agent never says
+    /// it, the client hints do.
+    pub build: String,
     pub os: Os,
     pub user_agent: String,
     pub sec_ch_ua: String,
@@ -227,6 +326,29 @@ impl IdentityProfile {
         }
         if !cfg.timezone.trim().is_empty() {
             self.timezone = cfg.timezone.clone();
+        } else if let Ok(zone) = iana_time_zone::get_timezone() {
+            // The traffic leaves from this machine's own address, and this is the clock that
+            // agrees with it. An exit moves it: `in_country`, `behind_undeclared_exit`.
+            self.timezone = zone;
+        }
+        self
+    }
+
+    /// Name the build of the browser that runs. One of another major is not this identity's, and
+    /// is ignored.
+    pub fn with_build(mut self, build: &str) -> Self {
+        let major = build.split('.').next().and_then(|m| m.parse::<u16>().ok());
+        if major == Some(self.chrome_major) && build.split('.').count() == 4 {
+            self.build = build.to_string();
+        }
+        self
+    }
+
+    /// Stop saying where this machine is, for traffic that leaves through an exit whose country
+    /// nobody declared.
+    pub fn behind_undeclared_exit(mut self, cfg: &crate::Config) -> Self {
+        if cfg.timezone.trim().is_empty() {
+            self.timezone = DEFAULT_TIMEZONE.into();
         }
         self
     }
@@ -238,15 +360,14 @@ impl IdentityProfile {
             os.ua_platform(),
             full_version
         );
-        // Brand list shape as Chromium emits it, and as verified coming out of wreq's emulation.
-        let sec_ch_ua = format!(
-            "\"Google Chrome\";v=\"{m}\", \"Not.A/Brand\";v=\"8\", \"Chromium\";v=\"{m}\"",
-            m = chrome_major
-        );
+        let sec_ch_ua = brands(chrome_major)
+            .map(|(brand, version)| format!("\"{brand}\";v=\"{version}\""))
+            .join(", ");
         let (width, height) = (1920, 1080);
         Self {
             engine: Engine::Chrome,
             chrome_major,
+            build: full_version.clone(),
             full_version,
             os,
             user_agent,
@@ -254,7 +375,7 @@ impl IdentityProfile {
             sec_ch_ua_platform: os.sec_ch_ua_platform(),
             sec_ch_ua_mobile: "?0",
             accept_language: "en-US,en;q=0.9".into(),
-            timezone: "America/New_York".into(),
+            timezone: DEFAULT_TIMEZONE.into(),
             platform_js: os.platform_js(),
             screen: Screen {
                 width,
@@ -362,7 +483,7 @@ impl IdentityProfile {
     /// cores and a 1920px screen, is a contradiction rather than a saving.
     pub fn as_phone(mut self) -> Self {
         self.user_agent = format!(
-            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) \
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) \
              Chrome/{} Mobile Safari/537.36",
             self.full_version
         );
@@ -476,26 +597,50 @@ impl IdentityProfile {
     /// `userAgentMetadata` for CDP `Emulation.setUserAgentOverride`, which is what actually
     /// populates `navigator.userAgentData` — a surface the old init script never touched.
     pub fn ua_metadata(&self) -> serde_json::Value {
-        let m = self.chrome_major.to_string();
+        let brands = brands(self.chrome_major);
+        let list = |full: bool| -> Vec<serde_json::Value> {
+            brands
+                .iter()
+                .map(|(brand, version)| {
+                    let version = match (full, brand.starts_with("Not")) {
+                        (false, _) => version.clone(),
+                        (true, true) => format!("{version}.0.0.0"),
+                        (true, false) => self.build.clone(),
+                    };
+                    serde_json::json!({"brand": brand, "version": version})
+                })
+                .collect()
+        };
+        let mobile = self.sec_ch_ua_mobile == "?1";
+        let at_home = self.os == Os::host();
+        let here = host_platform_version().filter(|_| at_home);
+        let (platform, platform_version) = match self.os {
+            _ if mobile => ("Android", "14.0.0"),
+            Os::Windows => ("Windows", here.unwrap_or("15.0.0")),
+            Os::MacOs => ("macOS", here.unwrap_or("14.6.1")),
+            // Chrome leaves it empty on Linux, whatever the kernel.
+            Os::Linux => ("Linux", ""),
+        };
+        // A phone names its model and leaves the processor blank; a desktop does the reverse.
+        let (architecture, bitness, model, form) = if mobile {
+            ("", "", "Pixel 8", "Mobile")
+        } else if at_home && cfg!(target_arch = "aarch64") {
+            ("arm", "64", "", "Desktop")
+        } else {
+            ("x86", "64", "", "Desktop")
+        };
         serde_json::json!({
-            "brands": [
-                {"brand": "Google Chrome", "version": m},
-                {"brand": "Not.A/Brand", "version": "8"},
-                {"brand": "Chromium", "version": m},
-            ],
-            "fullVersionList": [
-                {"brand": "Google Chrome", "version": self.full_version},
-                {"brand": "Not.A/Brand", "version": "8.0.0.0"},
-                {"brand": "Chromium", "version": self.full_version},
-            ],
-            "fullVersion": self.full_version,
-            "platform": match self.os { Os::Windows => "Windows", Os::MacOs => "macOS", Os::Linux => "Linux" },
-            "platformVersion": match self.os { Os::Windows => "15.0.0", Os::MacOs => "14.6.1", Os::Linux => "6.8.0" },
-            "architecture": "x86",
-            "model": "",
-            "mobile": false,
-            "bitness": "64",
+            "brands": list(false),
+            "fullVersionList": list(true),
+            "fullVersion": self.build,
+            "platform": platform,
+            "platformVersion": platform_version,
+            "architecture": architecture,
+            "model": model,
+            "mobile": mobile,
+            "bitness": bitness,
             "wow64": false,
+            "formFactors": [form],
         })
     }
 }
@@ -631,7 +776,8 @@ mod tests {
         // contradiction rather than a saving.
         let id = IdentityProfile::for_major(LATEST, Os::Windows).as_phone();
         assert!(id.user_agent.contains("Mobile"), "{}", id.user_agent);
-        assert!(id.user_agent.contains("Android"));
+        // What Chrome on Android has sent since it stopped naming the phone in the user agent.
+        assert!(id.user_agent.contains("(Linux; Android 10; K)"));
         assert_eq!(id.sec_ch_ua_mobile, "?1");
         assert!(id.screen.width < 500, "desktop screen on a phone");
         assert!(id.viewport.width <= id.screen.width);
@@ -697,7 +843,9 @@ mod tests {
         assert_eq!(id.chrome_major, newer);
         assert!(id.user_agent.contains(&format!("Chrome/{newer}.0.0.0")));
         assert!(id.sec_ch_ua.contains(&format!("v=\"{newer}\"")));
-        assert_eq!(id.ua_metadata()["brands"][0]["version"], newer.to_string());
+        assert!(id.ua_metadata()["brands"].as_array().unwrap().contains(
+            &serde_json::json!({"brand": "Google Chrome", "version": newer.to_string()})
+        ));
         // The http tier, over the same installed browser, still claims what it can shake hands as.
         let http = IdentityProfile::resolve(Some(newer), &crate::Config::default());
         assert_eq!(http.chrome_major, MAX_EMULATED_CHROME);
@@ -711,6 +859,130 @@ mod tests {
         let id = IdentityProfile::resolve(Some(140), &crate::Config::default());
         assert_eq!(id.chrome_major, 140);
         assert!(id.user_agent.contains("Chrome/140.0.0.0"));
+    }
+
+    /// The brand list is not free text: Chromium derives the made-up brand, its version and the
+    /// order of the three from the major. A list that belongs to another major is a contradiction
+    /// inside one header. These are the lists those releases sent.
+    #[test]
+    fn the_brand_list_is_the_one_that_major_sends() {
+        for (major, sent) in [
+            (
+                120,
+                r#""Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120""#,
+            ),
+            (
+                131,
+                r#""Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24""#,
+            ),
+            (
+                141,
+                r#""Google Chrome";v="141", "Not?A_Brand";v="8", "Chromium";v="141""#,
+            ),
+            (
+                147,
+                r#""Google Chrome";v="147", "Not.A/Brand";v="8", "Chromium";v="147""#,
+            ),
+        ] {
+            let id = IdentityProfile::for_major(major, Os::Windows);
+            assert_eq!(id.sec_ch_ua, sent);
+            let names: Vec<String> = id.ua_metadata()["brands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| format!("{}={}", b["brand"], b["version"]))
+                .collect();
+            assert_eq!(names.join(", "), sent.replace(";v=", "="));
+        }
+    }
+
+    /// `159.0.0.0` is what the user agent string says, and no browser has ever been built as it.
+    #[test]
+    fn the_full_version_is_the_build_of_the_browser_that_runs() {
+        let id = IdentityProfile::for_browser(Some(159), &crate::Config::default())
+            .with_build("159.0.8154.59");
+        let meta = id.ua_metadata();
+        assert_eq!(meta["fullVersion"], "159.0.8154.59");
+        let list = meta["fullVersionList"].as_array().unwrap();
+        for b in list {
+            let made_up = b["brand"].as_str().unwrap().starts_with("Not");
+            let want = if made_up { "8.0.0.0" } else { "159.0.8154.59" };
+            assert_eq!(b["version"], want, "{list:?}");
+        }
+        assert!(
+            id.user_agent.contains("Chrome/159.0.0.0"),
+            "{}",
+            id.user_agent
+        );
+        // A build of another major is not this browser's.
+        let other = IdentityProfile::for_major(149, Os::Windows).with_build("159.0.8154.59");
+        assert_eq!(other.ua_metadata()["fullVersion"], "149.0.0.0");
+    }
+
+    #[test]
+    fn a_desktop_says_it_is_a_desktop_and_a_phone_a_phone() {
+        let id = IdentityProfile::for_major(LATEST, Os::Windows);
+        assert_eq!(
+            id.ua_metadata()["formFactors"],
+            serde_json::json!(["Desktop"])
+        );
+        let phone = id.as_phone().ua_metadata();
+        assert_eq!(phone["formFactors"], serde_json::json!(["Mobile"]));
+        assert_eq!(phone["mobile"], true);
+        assert_eq!(phone["platform"], "Android");
+        assert_eq!(phone["model"], "Pixel 8");
+        assert_eq!(phone["platformVersion"], "14.0.0");
+    }
+
+    #[test]
+    fn a_system_version_is_said_the_way_the_browser_says_it() {
+        for (build, said) in [
+            (19045, "10.0.0"),
+            (22000, "14.0.0"),
+            (22631, "15.0.0"),
+            (26100, "19.0.0"),
+            (26200, "19.0.0"),
+        ] {
+            assert_eq!(windows_platform_version(build), said, "{build}");
+        }
+        let linux = IdentityProfile::for_major(159, Os::Linux).ua_metadata();
+        assert_eq!(linux["platformVersion"], "");
+        // The system says `15.5` for the first release of a minor, and Chrome always says three.
+        assert_eq!(three_parts("15.5\n").as_deref(), Some("15.5.0"));
+        assert_eq!(three_parts("14.6.1").as_deref(), Some("14.6.1"));
+        assert_eq!(three_parts("sw_vers: not found"), None);
+    }
+
+    /// The machine's own address is where the traffic leaves from, so its own clock is the one
+    /// that agrees with it. New York from a home line in Mexico is the one-line check failing.
+    #[test]
+    fn without_an_exit_the_clock_is_the_machines_own() {
+        let host = iana_time_zone::get_timezone().expect("this machine has a timezone");
+        let id = IdentityProfile::for_browser(None, &crate::Config::default());
+        assert_eq!(id.timezone, host);
+        let set = crate::Config {
+            timezone: "Asia/Tokyo".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            IdentityProfile::for_browser(None, &set).timezone,
+            "Asia/Tokyo"
+        );
+    }
+
+    /// Behind an exit nobody declared a country for, the machine's clock would say where the
+    /// person really is. That stays unsaid.
+    #[test]
+    fn behind_an_undeclared_exit_the_clock_of_the_machine_is_not_said() {
+        let cfg = crate::Config::default();
+        let id = IdentityProfile::for_browser(None, &cfg).behind_undeclared_exit(&cfg);
+        assert_eq!(id.timezone, DEFAULT_TIMEZONE);
+        let set = crate::Config {
+            timezone: "Asia/Tokyo".into(),
+            ..Default::default()
+        };
+        let id = IdentityProfile::for_browser(None, &set).behind_undeclared_exit(&set);
+        assert_eq!(id.timezone, "Asia/Tokyo");
     }
 
     #[test]

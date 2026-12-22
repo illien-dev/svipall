@@ -212,7 +212,8 @@ a spent session is retired rather than changing its face on every request.*
   because their protocol is Chrome's. [`docs/firefox.md`](firefox.md) sets out what a
   patched-Gecko browser engine would add and what it would cost.
 - **Stealth that goes far beyond `navigator.webdriver`**: coherent machine identities (screen, GPU,
-  fonts, languages, timezone, memory, DPR), deterministic canvas/audio/text-geometry noise, WebRTC
+  fonts, languages, timezone, memory, DPR), client hints compared in a test with the ones the
+  installed browser sends by itself, deterministic canvas/audio/text-geometry noise, WebRTC
   mitigations behind proxies, and fixes for known DevTools automation traces. The tested surfaces passed
   [160/160](proof.md#automation-tells-160-of-160-offline-and-it-fails-the-build).
 - **Human-like behaviour**: Bézier pointer paths that land off-centre, typing cadence by digraph,

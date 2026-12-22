@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use svipall_cdp::browser::{Browser, BrowserConfig, HeadlessMode};
 use svipall_cdp::cdp::browser_protocol::emulation::{
     SetFocusEmulationEnabledParams, SetHardwareConcurrencyOverrideParams, SetLocaleOverrideParams,
-    SetTimezoneOverrideParams, SetUserAgentOverrideParams, UserAgentMetadata,
+    SetTimezoneOverrideParams,
 };
 use svipall_cdp::cdp::browser_protocol::page::CaptureScreenshotFormat;
 use svipall_cdp::cdp::js_protocol::runtime::EventConsoleApiCalled;
@@ -197,43 +197,104 @@ fn stealth_js(id: &IdentityProfile) -> String {
   // Not defined here any more: `launch` sizes the OS window to the viewport plus that chrome, so
   // every realm reads the same honest number and there is nothing to contradict.
 
-  // Deterministic per-identity noise. Noise that changes every load is as identifying as none:
-  // the point is to be *a* consistent machine, not a different one each time.
-  let seed = {seed} >>> 0;
-  const rnd = () => {{ seed ^= seed << 13; seed >>>= 0; seed ^= seed >> 17; seed ^= seed << 5; seed >>>= 0; return seed / 4294967296; }};
+  // Per-identity noise on what a page can read back after drawing or playing something, so that
+  // this machine's rasteriser is not a name for it.
+  //
+  // A function of the seed and of the place, never a draw from a generator: the same drawing read
+  // twice, whole or in part, as pixels or as a file, has to be one drawing. And only where the
+  // rasteriser had a choice, which is the edge of a shape: a flat colour that comes back as
+  // another colour is noise announcing itself. The previous version failed both on every read,
+  // wrote its noise into the page's own canvas, and gave a canvas nobody had used a 2d context,
+  // which a canvas gets once and for all.
+  const seed = {seed} >>> 0;
+  const mix = (a, b) => {{
+    let h = (seed ^ Math.imul(a + 1, 0x9E3779B1) ^ Math.imul(b + 1, 0x85EBCA6B)) >>> 0;
+    h = (h ^ (h >>> 15)) >>> 0; h = Math.imul(h, 0x2C1B3C6D) >>> 0;
+    return (h ^ (h >>> 13)) >>> 0;
+  }};
   try {{
     const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
+    // Speckle `px`, a w by h region of the canvas behind `ctx` whose corner is at (x0, y0), and
+    // say which pixels changed.
+    const speckle = (ctx, px, x0, y0, w, h, extra) => {{
+      const changed = [];
+      const cw = ctx.canvas.width;
+      if (!(px instanceof Uint8ClampedArray) || w < 1 || h < 1) return changed;
+      // One column wider on each side: whether a pixel is on an edge is about its neighbours, and
+      // a crop that could not see them would answer differently from the whole.
+      const wide = origGetImageData.call(ctx, x0 - 1, y0, w + 2, h, ...extra).data;
+      for (let r = 0; r < h; r++) {{
+        const y = y0 + r;
+        for (let x = x0 + ((mix(y, 0) % 61) - (x0 % 61) + 61) % 61; x < x0 + w; x += 61) {{
+          if (x < 1 || x >= cw - 1) continue;
+          // A colour where the pixel is opaque, its opacity where it is black ink on nothing. A
+          // translucent colour is left: the engine rounds it on the way into a file.
+          const p = (r * (w + 2) + (x - x0 + 1)) * 4;
+          const ink = wide[p + 3] !== 255;
+          if (ink && (wide[p] || wide[p + 1] || wide[p + 2])) continue;
+          const at = p + (ink ? 3 : mix(x, y) % 3);
+          const v = wide[at];
+          if (v === 0 || v === 255 || v === wide[at - 4] || v === wide[at + 4]) continue;
+          px[(r * w + (x - x0)) * 4 + (at & 3)] = v ^ 1;
+          changed.push([x, y]);
+        }}
+      }}
+      return changed;
+    }};
     const getImageData = function getImageData(x, y, w, h) {{
       const data = origGetImageData.apply(this, arguments);
-      for (let i = 0; i < data.data.length; i += 997) {{
-        data.data[i] = (data.data[i] + ((rnd() * 2) | 0)) & 255;
-      }}
+      try {{
+        const left = Math.trunc(w < 0 ? x + w : x), top = Math.trunc(h < 0 ? y + h : y);
+        speckle(this, data.data, left, top, data.width, data.height, Array.from(arguments).slice(4));
+      }} catch (e) {{}}
       return data;
     }};
     remember(getImageData);
     CanvasRenderingContext2D.prototype.getImageData = getImageData;
 
+    // The file is made from a copy, which is what leaves the page's canvas as the page left it.
+    // One that cannot be read back is handed to the engine, whose refusal is the right one.
+    const speckled = (canvas) => {{
+      try {{
+        if (!(canvas.width > 0 && canvas.height > 0)) return canvas;
+        const copy = canvas.ownerDocument.createElement('canvas');
+        copy.width = canvas.width; copy.height = canvas.height;
+        const ctx = copy.getContext('2d');
+        ctx.drawImage(canvas, 0, 0);
+        const d = origGetImageData.call(ctx, 0, 0, copy.width, copy.height);
+        for (const [x, y] of speckle(ctx, d.data, 0, 0, copy.width, copy.height, [])) {{
+          ctx.putImageData(d, 0, 0, x, y, 1, 1);
+        }}
+        return copy;
+      }} catch (e) {{ return canvas; }}
+    }};
     const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
     const toDataURL = function toDataURL() {{
-      try {{
-        const ctx = this.getContext('2d');
-        if (ctx && this.width > 0 && this.height > 0) {{
-          const d = origGetImageData.call(ctx, 0, 0, 1, 1);
-          d.data[0] = (d.data[0] + ((rnd() * 2) | 0)) & 255;
-          ctx.putImageData(d, 0, 0);
-        }}
-      }} catch (e) {{}}
-      return origToDataURL.apply(this, arguments);
+      return origToDataURL.apply(speckled(this), arguments);
     }};
     remember(toDataURL);
     HTMLCanvasElement.prototype.toDataURL = toDataURL;
+    const origToBlob = HTMLCanvasElement.prototype.toBlob;
+    const toBlob = function toBlob(callback) {{
+      return origToBlob.apply(speckled(this), arguments);
+    }};
+    remember(toBlob);
+    HTMLCanvasElement.prototype.toBlob = toBlob;
   }} catch (e) {{}}
 
   try {{
+    // The engine hands out one array per channel and the page may write to it, so it is touched
+    // once. Silence is left silent.
+    const heard = new WeakSet();
     const origGetChannelData = AudioBuffer.prototype.getChannelData;
     const getChannelData = function getChannelData() {{
       const out = origGetChannelData.apply(this, arguments);
-      for (let i = 0; i < out.length; i += 1000) out[i] += (rnd() - 0.5) * 1e-7;
+      if (!heard.has(out)) {{
+        heard.add(out);
+        for (let i = mix(out.length, 0) % 1000; i < out.length; i += 1000) {{
+          if (out[i] !== 0) out[i] += (mix(i, 1) / 4294967296 - 0.5) * 1e-7;
+        }}
+      }}
       return out;
     }};
     remember(getChannelData);
@@ -634,6 +695,30 @@ fn webrtc_args(has_proxy: bool) -> &'static [&'static str] {
             "--webrtc-ip-handling-policy=default_public_interface_only",
         ]
     }
+}
+
+/// `Emulation.setUserAgentOverride` with every client hint a browser has.
+///
+/// The generated type predates `formFactors` and leaves out `fullVersion`, and what it cannot
+/// carry the browser answers empty: a desktop Chrome with no form factor and no full version,
+/// which is no Chrome at all.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UserAgentOverride {
+    user_agent: String,
+    accept_language: String,
+    platform: &'static str,
+    user_agent_metadata: serde_json::Value,
+}
+
+impl svipall_cdp::Method for UserAgentOverride {
+    fn identifier(&self) -> svipall_cdp::types::MethodId {
+        "Emulation.setUserAgentOverride".into()
+    }
+}
+
+impl svipall_cdp::Command for UserAgentOverride {
+    type Response = serde_json::Value;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1182,9 +1267,29 @@ fn major_of(version: &str) -> Option<u16> {
 /// Chrome major of a binary. Prefers the free answer (a version directory beside the executable,
 /// which Chrome, Edge, Brave and Vivaldi all keep) over spawning `--version`.
 pub fn browser_version(exe: &std::path::Path) -> Option<u16> {
+    major_of(&browser_build(exe)?)
+}
+
+/// The whole version of a binary (`159.0.8154.59`), which is what its client hints say.
+pub fn browser_build(exe: &std::path::Path) -> Option<String> {
     version_from_sibling_dir(exe)
         .or_else(|| version_from_ancestor_dir(exe))
         .or_else(|| version_from_cli(exe))
+}
+
+/// The build an identity that says Chrome may state for this binary, which is none when another
+/// vendor numbered it.
+fn chrome_build<'a>(exe: &std::path::Path, build: &'a str) -> Option<&'a str> {
+    match Brand::of(exe) {
+        Brand::Managed | Brand::Chrome | Brand::Chromium => Some(build),
+        Brand::Edge | Brand::SelfDefending => None,
+    }
+}
+
+/// A name that *is* a version. `major_of` reads the first number it finds, and `chrome-win64` has
+/// one.
+fn is_version(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_digit()) && major_of(name).is_some()
 }
 
 /// The managed browser lives under `cft/<version>/chrome-win64/chrome.exe`: the version is an
@@ -1193,19 +1298,16 @@ pub fn browser_version(exe: &std::path::Path) -> Option<u16> {
 /// Measured: without this the managed browser reported `Chrome ?`, the identity fell back to a
 /// default major, and the user agent named a Chrome five versions older than the engine actually
 /// running — a mismatch every vendor's client script can check in one line.
-fn version_from_ancestor_dir(exe: &std::path::Path) -> Option<u16> {
+fn version_from_ancestor_dir(exe: &std::path::Path) -> Option<String> {
     exe.ancestors()
         .skip(1)
         .filter_map(|a| a.file_name())
         .map(|n| n.to_string_lossy().to_string())
-        // Only a name that *is* a version. `major_of` reads the first number it finds, and
-        // `chrome-win64` has one.
-        .filter(|n| n.chars().next().is_some_and(|c| c.is_ascii_digit()))
-        .find_map(|n| major_of(&n))
+        .find(|n| is_version(n))
 }
 
 /// Chromium keeps `Application\<version>\` beside `chrome.exe`. Reading the directory name is free.
-fn version_from_sibling_dir(exe: &std::path::Path) -> Option<u16> {
+fn version_from_sibling_dir(exe: &std::path::Path) -> Option<String> {
     let dir = exe.parent()?;
     std::fs::read_dir(dir)
         .ok()?
@@ -1215,17 +1317,23 @@ fn version_from_sibling_dir(exe: &std::path::Path) -> Option<u16> {
         // Only a name that *is* a version, the same rule `version_from_ancestor_dir` uses.
         // Without it, a browser in a shared bin directory takes its version from whatever else
         // lives there: `/usr/bin/chromium` read `/usr/bin/X11` and reported Chrome 11.
-        .filter(|n| n.chars().next().is_some_and(|c| c.is_ascii_digit()))
-        .filter_map(|n| major_of(&n))
-        .max()
+        .filter(|n| is_version(n))
+        .max_by_key(|n| {
+            n.split('.')
+                .map(|part| part.parse::<u32>().unwrap_or(0))
+                .collect::<Vec<_>>()
+        })
 }
 
-fn version_from_cli(exe: &std::path::Path) -> Option<u16> {
+fn version_from_cli(exe: &std::path::Path) -> Option<String> {
     let out = std::process::Command::new(exe)
         .arg("--version")
         .output()
         .ok()?;
-    major_of(&String::from_utf8_lossy(&out.stdout))
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .find(|word| is_version(word))
+        .map(str::to_string)
 }
 
 /// Every usable browser on this machine, best first.
@@ -1402,7 +1510,8 @@ impl BrowserPool {
     pub fn new(cfg: Config) -> Self {
         let (keep_max, keep_secs) = (cfg.warm_keep_max, cfg.warm_keep_secs);
         let exe = detect_all(&cfg).into_iter().next();
-        let major = exe.as_deref().and_then(browser_version);
+        let build = exe.as_deref().and_then(browser_build);
+        let major = build.as_deref().and_then(major_of);
         match &exe {
             // What is wrong with it is said by the server that owns this pool, once per process
             // and against the stable channel; see `advice`.
@@ -1418,7 +1527,14 @@ impl BrowserPool {
         // One identity for every browser tier, built once here, and it states the version of the
         // browser that will run: see `IdentityProfile::for_browser` for what claiming the http
         // tier's ceiling instead cost.
-        let identity = IdentityProfile::for_browser(major, &cfg);
+        let mut identity = IdentityProfile::for_browser(major, &cfg);
+        if let Some(build) = exe
+            .as_deref()
+            .zip(build.as_deref())
+            .and_then(|(exe, build)| chrome_build(exe, build))
+        {
+            identity = identity.with_build(build);
+        }
         // The isolated world the CDP client evaluates in takes its name from the same seed as the
         // canvas noise, so one identity really does drive everything. Upstream shipped a constant
         // spelling out the automation library, which is free identification for anything that
@@ -1884,6 +2000,7 @@ impl BrowserPool {
         };
         let id = match proxy.and_then(svipall_core::store::region_for_proxy) {
             Some(region) => base.in_country(region.country),
+            None if proxy.is_some() => base.behind_undeclared_exit(&self.cfg),
             None => base,
         };
         if mobile {
@@ -1945,27 +2062,18 @@ impl BrowserPool {
         // userAgentMetadata is what actually populates navigator.userAgentData and the Sec-CH-UA
         // request headers. The previous code set neither, so the browser tiers announced a Chrome
         // version in the UA and a different, un-spoofed one in the client hints.
-        // Chrome fills `navigator.languages` from this string by splitting it on commas, quality
-        // values and all, so the header form puts `en;q=0.9` into an array that may only hold
-        // language tags. The stealth tiers redefine `navigator.languages` and can afford the real
-        // header; the `browser` tier has no script to correct it, so it gets the tags.
-        let accept_language = if tier.stealth() {
-            id.accept_language.clone()
-        } else {
-            id.language_tags().join(",")
-        };
-        let mut ua_params = SetUserAgentOverrideParams::builder()
-            .user_agent(id.user_agent.clone())
-            .accept_language(accept_language)
-            .platform(id.platform_js);
-        match serde_json::from_value::<UserAgentMetadata>(id.ua_metadata()) {
-            Ok(meta) => ua_params = ua_params.user_agent_metadata(meta),
-            // Not fatal: the UA string still applies, but client hints would then come from the
-            // real binary and contradict it, so say so rather than fail quietly.
-            Err(e) => tracing::warn!("userAgentMetadata rejected by this CDP version: {e}"),
-        }
-        let ua_params = ua_params.build().map_err(|e| anyhow!(e))?;
-        page.execute(ua_params).await.context("set user agent")?;
+        // Language tags, never the header form. Chrome fills `navigator.languages` from this string
+        // and writes the header from it too, adding the quality values itself: given
+        // `en-US,en;q=0.9` it sent `en-US,en;q=0.9;q=0.9`, which no browser does and any server
+        // can see before a single script has run.
+        page.execute(UserAgentOverride {
+            user_agent: id.user_agent.clone(),
+            accept_language: id.language_tags().join(","),
+            platform: id.platform_js,
+            user_agent_metadata: id.ua_metadata(),
+        })
+        .await
+        .context("set user agent")?;
 
         // A proxy that wants a username gets one, over the protocol, before the first navigation.
         // Without this every browser-tier fetch through a `user:pass` proxy stalls on a 407 the
@@ -3123,7 +3231,10 @@ mod tests {
         let exe = std::path::Path::new(
             "C:/Users/x/.svipall/browser/cft/152.0.7977.75/chrome-win64/chrome.exe",
         );
-        assert_eq!(version_from_ancestor_dir(exe), Some(152));
+        assert_eq!(
+            version_from_ancestor_dir(exe),
+            Some("152.0.7977.75".to_string())
+        );
         assert_eq!(
             version_from_ancestor_dir(std::path::Path::new("C:/Program Files/Chrome/chrome.exe")),
             None,
@@ -3280,10 +3391,36 @@ mod tests {
         std::fs::write(&exe, b"not really an exe").unwrap();
         assert_eq!(
             version_from_sibling_dir(&exe),
-            Some(152),
+            Some("152.0.7977.75".to_string()),
             "should pick the newest version directory"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn only_a_chrome_lends_its_build_to_an_identity_that_says_chrome() {
+        // Every vendor numbers its own releases. `159.1.101.68` is a Brave, and an identity that
+        // called itself Google Chrome 159.1.101.68 would name a build nobody ever shipped.
+        let build = "159.1.101.68";
+        for (path, says) in [
+            ("C:/x/.svipall/browser/cft/159/chrome.exe", Some(build)),
+            (
+                "C:/Program Files/Google/Chrome/Application/chrome.exe",
+                Some(build),
+            ),
+            ("/usr/bin/chromium", Some(build)),
+            (
+                "C:/x/BraveSoftware/Brave-Browser/Application/brave.exe",
+                None,
+            ),
+            ("C:/x/Microsoft/Edge/Application/msedge.exe", None),
+        ] {
+            assert_eq!(
+                chrome_build(std::path::Path::new(path), build),
+                says,
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -3306,7 +3443,7 @@ mod tests {
         std::fs::create_dir_all(tmp.join("152.0.7977.75")).unwrap();
         assert_eq!(
             version_from_sibling_dir(&exe),
-            Some(152),
+            Some("152.0.7977.75".to_string()),
             "a real version directory beside it still wins"
         );
         let _ = std::fs::remove_dir_all(&tmp);

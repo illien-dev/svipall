@@ -361,6 +361,23 @@ Beyond the score:
   "the page did not render". Fixing it renames a block. It cannot make a page arrive, and the
   baseline says exactly that.
 
+### Client hints corrected: single visits, 2026-12-22
+
+The emulated identity used to send client hints no Chrome sends: a made-up brand from another
+release, a full version ending in `.0.0.0`, no form factor and a malformed `Accept-Language`. The
+same four pages were read once with the build before the fix and once with the build after it, in
+one session and from one address.
+
+| Site | Before | After |
+|---|---|---|
+| etsy.com search | blocked | opened |
+| reuters.com | blocked | opened |
+| wsj.com | blocked | opened |
+| g2.com | blocked | blocked |
+
+G2 later refused the native browser from the same address too, so that row says nothing about the
+fix. One visit per build is an observation, not a median, and no baseline was replaced with it.
+
 <a id="what-svipall-does-not-get-past-and-why"></a>
 
 ### Failures investigated in earlier runs
