@@ -46,7 +46,7 @@ const ASK: &str = r#"(async () => {
   return JSON.stringify({
     pixels_twice: same(one, two), crop_agrees: same([...crop], cut), url_twice: u1 === u2,
     canvas_untouched: same(one, after), blob_is_the_url: same(await blob(c), png),
-    flat_is_exact: exact, still_free: !!fresh.getContext('webgl'),
+    flat_is_exact: exact, still_free: !!fresh.getContext('bitmaprenderer'),
     sound_twice: same(p1, p2), silence_is_silent: silent.getChannelData(0).every(v => v === 0),
   });
 })()"#;
