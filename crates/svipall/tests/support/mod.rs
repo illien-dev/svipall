@@ -194,6 +194,7 @@ fn byte_range(head: &str, len: usize) -> Option<(usize, usize)> {
 pub struct Site {
     pub port: u16,
     hits: Arc<Mutex<HashMap<String, usize>>>,
+    heads: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Site {
@@ -209,13 +210,14 @@ impl Site {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
 
-        let (t, h) = (table.clone(), hits.clone());
+        let heads: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let (t, h, seen) = (table.clone(), hits.clone(), heads.clone());
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     return;
                 };
-                let (t, h) = (t.clone(), h.clone());
+                let (t, h, seen) = (t.clone(), h.clone(), seen.clone());
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 2048];
@@ -229,6 +231,7 @@ impl Site {
                     let head = String::from_utf8_lossy(&buf).to_string();
                     let target = head.split_whitespace().nth(1).unwrap_or("/").to_string();
                     let path = target.split('?').next().unwrap_or("/").to_string();
+                    seen.lock().unwrap().insert(path.clone(), head.clone());
                     let nth = {
                         let mut hits = h.lock().unwrap();
                         let n = hits.entry(path.clone()).or_insert(0);
@@ -289,11 +292,17 @@ impl Site {
                 });
             }
         });
-        Self { port, hits }
+        Self { port, hits, heads }
     }
 
     pub fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    /// A header of the last request for a path, as it arrived: the only place a header the browser
+    /// writes by itself can be read.
+    pub fn header(&self, path: &str, name: &str) -> Option<String> {
+        header_value(self.heads.lock().unwrap().get(path)?, name)
     }
 
     /// How many times a path was actually requested. This is how "the cache served it" and "the

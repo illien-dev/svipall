@@ -168,7 +168,8 @@ http3 = false                # speak HTTP/3 to sites that advertised it. Needs `
 
 # Identity and exits
 locale = ""                  # empty = follow the exit's declared country
-timezone = ""
+timezone = ""                # empty = this machine's own, or the exit's declared country. Behind an
+                             # exit with no declared country it is New York, never this machine's
 exit_strategy = "sticky"     # or round_robin, for domains with a pool of exits
 reputation_budget = 250      # what one address may have outstanding with one host; 0 = off
 reputation_half_life_hours = 6   # how long until half of what was spent stops counting

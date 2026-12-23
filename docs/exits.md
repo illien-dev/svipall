@@ -190,7 +190,9 @@ recording it as one would lose the page for that crawl id forever.
   Chrome cannot read userinfo from `--proxy-server` (it pops a 407 dialog instead), and the
   argument vector is readable by every other process on the machine.
 * **Locale.** The exit's declared country sets the identity's timezone and language. A proxy in
-  Frankfurt with a New York clock is a contradiction that costs nothing to avoid.
+  Frankfurt with a New York clock is a contradiction that costs nothing to avoid. With no exit, the
+  clock is this machine's own. With an exit whose country you did not declare it is New York's,
+  because this machine's would say where you are.
 
 ## What is not here
 

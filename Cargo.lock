@@ -4004,6 +4004,7 @@ dependencies = [
  "anyhow",
  "dirs",
  "flate2",
+ "iana-time-zone",
  "lopdf 0.36.0",
  "pbkdf2",
  "pdf-extract",
