@@ -29,7 +29,7 @@ The whole gate runs in CI on Linux, Windows and macOS, so these rules hold for e
 3. No dead code, unused dependencies or unused fields.
 4. Code, comments, documentation and identifiers are in English.
 
-Read [`CLAUDE.md`](CLAUDE.md) first. It is the short version of how the pieces fit together, and
+Read [`AGENTS.md`](AGENTS.md) first. It is the short version of how the pieces fit together, and
 it may show that the architecture already answers your idea another way.
 
 ### Where things go
